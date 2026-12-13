@@ -1,0 +1,151 @@
+// Magma fixture server (ADR 0080): one worker multiplexing connections over a
+// loopback listener, so a stalled client does not hold up a ready one.
+//
+//   magma-demo <portfile> [budget_ms] [target] [max_ms]
+//
+// Binds 127.0.0.1 on an OS-assigned ephemeral port, writes the port to <portfile>
+// (so a client can find it), then runs Magma's readiness loop: each connection has
+// <budget_ms> to deliver a complete request header block (CRLF CRLF); on a complete
+// request it writes a fixed response and closes (served), and a connection that
+// misses its deadline is closed (expired) — without blocking the others. The loop
+// returns once served + expired >= <target>, then prints one summary line to
+// stdout and exits:
+//
+//   magma served=<s> expired=<e> peer_closed=<p> released=<r> errors=<x>
+//
+// Defaults: budget_ms=600, target=2, max_ms=10000 (an absolute safety cap).
+
+use magma::serve_until
+use magma::summary_served
+use magma::summary_expired
+use magma::summary_peer_closed
+use magma::summary_released
+use magma::summary_errors
+use net::listen_loopback
+use net::local_port
+use net::close
+use net::epoll_create
+use net::ignore_sigpipe
+use fs::create_file
+use fs::write_file
+use fs::write_all
+
+fn parse_uint(b: &bytes, dflt: i64) -> i64 {
+    let n = len(b)
+    if n == 0 || n > 18 {
+        return dflt
+    }
+    var v: i64 = 0
+    var i = 0
+    while i < n {
+        let ch = b[i]
+        if ch < 48 || ch > 57 {
+            return dflt
+        }
+        v = v * 10 + ((ch - 48) as i64)
+        i = i + 1
+    }
+    return v
+}
+
+fn arg_or_default(i: i32, dflt: i64) -> i64 {
+    var b: bytes = seq_new()
+    if args::get(i, &mut b) {
+        return parse_uint(&b, dflt)
+    }
+    return dflt
+}
+
+fn append_str(out: &mut bytes, s: &str) {
+    let n = len(s)
+    var i = 0
+    while i < n {
+        push(*out, s[i])
+        i = i + 1
+    }
+}
+
+fn append_decimal(out: &mut bytes, n: i64) {
+    if n == 0 {
+        push(*out, 48)
+        return
+    }
+    var digits: bytes = seq_new()
+    var v = n
+    while v > 0 {
+        push(digits, ((v % 10) + 48) as u8)
+        v = v / 10
+    }
+    var i = len(digits) - 1
+    while i >= 0 {
+        push(*out, digits[i])
+        i = i - 1
+    }
+}
+
+fn write_port_file(path: &str, port: i32) {
+    var b: bytes = seq_new()
+    append_decimal(&mut b, port as i64)
+    match create_file(path) {
+        Ok(f) => { let _w = write_file(&f, &b) }
+        Err(e) => {}
+    }
+}
+
+fn main() -> i32 {
+    var pfb: bytes = seq_new()
+    if !args::get(1, &mut pfb) {
+        var msg: bytes = seq_new()
+        let u = "usage: magma-demo <portfile> [budget_ms] [target] [max_ms]\n"
+        append_str(&mut msg, &u)
+        let _e = write_all(2, &msg)
+        return 2
+    }
+    let budget = arg_or_default(2, 600) as i32
+    let target = arg_or_default(3, 2) as i32
+    let maxms = arg_or_default(4, 10000) as i32
+    let pfpath = to_str(pfb)
+
+    let _s = ignore_sigpipe()
+    let lfd = listen_loopback(0, 64)
+    if lfd < 0 {
+        return 1
+    }
+    let port = local_port(lfd)
+    if port < 0 {
+        let _c = close(lfd)
+        return 1
+    }
+    write_port_file(&pfpath, port)
+
+    let epfd = epoll_create()
+    if epfd < 0 {
+        let _c = close(lfd)
+        return 1
+    }
+
+    let sum = serve_until(lfd, budget, target, epfd, maxms)
+
+    var line: bytes = seq_new()
+    let l0 = "magma served="
+    append_str(&mut line, &l0)
+    append_decimal(&mut line, summary_served(&sum) as i64)
+    let l1 = " expired="
+    append_str(&mut line, &l1)
+    append_decimal(&mut line, summary_expired(&sum) as i64)
+    let l2 = " peer_closed="
+    append_str(&mut line, &l2)
+    append_decimal(&mut line, summary_peer_closed(&sum) as i64)
+    let l3 = " released="
+    append_str(&mut line, &l3)
+    append_decimal(&mut line, summary_released(&sum) as i64)
+    let l4 = " errors="
+    append_str(&mut line, &l4)
+    append_decimal(&mut line, summary_errors(&sum) as i64)
+    push(line, 10)
+    let _w = write_all(1, &line)
+
+    let _ce = close(epfd)
+    let _cl = close(lfd)
+    return 0
+}

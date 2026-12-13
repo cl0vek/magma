@@ -1,0 +1,256 @@
+// Magma comparison server (ADR 0081): serve ONE fixed plaintext route two ways,
+// so a benchmark can isolate the I/O model.
+//
+//   magma-bench <mode> <portfile> <target> [budget_ms] [resp_extra] [sndbuf]
+//
+//   mode   = "magma"  — Magma's single-worker readiness loop (multiplexed), or
+//            "worker" — a Granite-style single worker: one connection fully handled
+//                       at a time, blocking accept + blocking recv (deadline) +
+//                       blocking send, then the next (what prefork(1) runs).
+//
+// Both bind loopback on an ephemeral port (written to <portfile>), read each
+// request up to its CRLF CRLF header, and send the SAME response: a fixed small
+// body plus <resp_extra> filler bytes. They serve <target> requests, then print:
+//
+//   bench mode=<mode> served=<n> elapsed_ms=<ms>
+//
+// This is the only difference between the two runs — the request read path, the
+// response bytes, the deadline, and the socket options are identical — so a
+// head-to-head measures the I/O model, not the handler. Defaults: budget_ms=2000,
+// resp_extra=0, sndbuf=0 (no cap).
+
+use std::Option
+use magma::serve
+use magma::build_response
+use magma::append_str
+use magma::summary_served
+use net::listen_loopback
+use net::local_port
+use net::accept
+use net::recv
+use net::send
+use net::close
+use net::set_recv_timeout
+use net::set_send_timeout
+use net::set_sndbuf
+use net::epoll_create
+use net::ignore_sigpipe
+use net::monotonic_millis
+use fs::create_file
+use fs::write_file
+
+fn parse_uint(b: &bytes, dflt: i64) -> i64 {
+    let n = len(b)
+    if n == 0 || n > 18 {
+        return dflt
+    }
+    var v: i64 = 0
+    var i = 0
+    while i < n {
+        let ch = b[i]
+        if ch < 48 || ch > 57 {
+            return dflt
+        }
+        v = v * 10 + ((ch - 48) as i64)
+        i = i + 1
+    }
+    return v
+}
+
+fn arg_bytes(i: i32) -> bytes {
+    var b: bytes = seq_new()
+    let _g = args::get(i, &mut b)
+    return b
+}
+
+fn arg_or_default(i: i32, dflt: i64) -> i64 {
+    var b: bytes = seq_new()
+    if args::get(i, &mut b) {
+        return parse_uint(&b, dflt)
+    }
+    return dflt
+}
+
+fn bytes_eq_str(b: &bytes, s: &str) -> bool {
+    if len(b) != len(s) {
+        return false
+    }
+    var i = 0
+    while i < len(b) {
+        if b[i] != s[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn advance_crlf(st: i32, b: u8) -> i32 {
+    if st >= 4 { return 4 }
+    if st == 0 { if b == 13 { return 1 } return 0 }
+    if st == 1 { if b == 10 { return 2 } if b == 13 { return 1 } return 0 }
+    if st == 2 { if b == 13 { return 3 } return 0 }
+    if b == 10 { return 4 }
+    if b == 13 { return 1 }
+    return 0
+}
+
+fn append_decimal(out: &mut bytes, n: i64) {
+    if n == 0 {
+        push(*out, 48)
+        return
+    }
+    var digits: bytes = seq_new()
+    var v = n
+    while v > 0 {
+        push(digits, ((v % 10) + 48) as u8)
+        v = v / 10
+    }
+    var i = len(digits) - 1
+    while i >= 0 {
+        push(*out, digits[i])
+        i = i - 1
+    }
+}
+
+fn write_port_file(path: &str, port: i32) {
+    var b: bytes = seq_new()
+    append_decimal(&mut b, port as i64)
+    match create_file(path) {
+        Ok(f) => { let _w = write_file(&f, &b) }
+        Err(e) => {}
+    }
+}
+
+// Granite-style single worker: one connection fully handled at a time, blocking.
+fn run_worker(lfd: i32, budget_ms: i32, resp: &bytes, target: i32, sndbuf: i32) -> i32 {
+    let rlen = len(resp)
+    var served = 0
+    while served < target {
+        let cfd = accept(lfd)
+        if cfd >= 0 {
+            let _t = set_recv_timeout(cfd, budget_ms)
+            let _st = set_send_timeout(cfd, budget_ms)
+            if sndbuf > 0 {
+                let _sb = set_sndbuf(cfd, sndbuf)
+            }
+            var chunk: bytes = seq_new()
+            var z = 0
+            while z < 2048 {
+                push(chunk, 0)
+                z = z + 1
+            }
+            var crlf = 0
+            var reading = true
+            var ok = false
+            while reading {
+                let n = recv(cfd, &mut chunk)
+                if n <= 0 {
+                    reading = false
+                } else {
+                    var k = 0
+                    let got = n as i32
+                    while k < got && reading {
+                        crlf = advance_crlf(crlf, chunk[k])
+                        if crlf >= 4 {
+                            reading = false
+                            ok = true
+                        }
+                        k = k + 1
+                    }
+                }
+            }
+            if ok {
+                var w = 0
+                var sending = true
+                while sending {
+                    if w >= rlen {
+                        sending = false
+                    } else {
+                        let sent = send(cfd, resp, w, rlen - w)
+                        if sent > 0 {
+                            w = w + (sent as i32)
+                        } else {
+                            sending = false
+                        }
+                    }
+                }
+                served = served + 1
+            }
+            let _c = close(cfd)
+        }
+    }
+    return served
+}
+
+fn main() -> i32 {
+    let modeb = arg_bytes(1)
+    let pfb = arg_bytes(2)
+    let target = arg_or_default(3, 100) as i32
+    let budget = arg_or_default(4, 2000) as i32
+    let extra = arg_or_default(5, 0) as i32
+    let sndbuf = arg_or_default(6, 0) as i32
+
+    let magma_name = "magma"
+    let is_magma = bytes_eq_str(&modeb, &magma_name)
+    let pfpath = to_str(pfb)
+
+    let _s = ignore_sigpipe()
+    let lfd = listen_loopback(0, 128)
+    if lfd < 0 {
+        return 1
+    }
+    let port = local_port(lfd)
+    if port < 0 {
+        let _c = close(lfd)
+        return 1
+    }
+    write_port_file(&pfpath, port)
+
+    var resp: bytes = seq_new()
+    build_response(&mut resp, extra)
+
+    let t0 = monotonic_millis()
+    var served = 0
+    if is_magma {
+        let epfd = epoll_create()
+        if epfd < 0 {
+            let _c = close(lfd)
+            return 1
+        }
+        // target only (no expiries under a healthy load); large safety cap.
+        let sum = serve(lfd, budget, epfd, &resp, sndbuf, target, 600000)
+        served = summary_served(&sum)
+        let _ce = close(epfd)
+    } else {
+        served = run_worker(lfd, budget, &resp, target, sndbuf)
+    }
+    let elapsed = monotonic_millis() - t0
+
+    var line: bytes = seq_new()
+    let l0 = "bench mode="
+    append_str(&mut line, &l0)
+    if is_magma {
+        let lm = "magma"
+        append_str(&mut line, &lm)
+    } else {
+        let lw = "worker"
+        append_str(&mut line, &lw)
+    }
+    let l1 = " served="
+    append_str(&mut line, &l1)
+    append_decimal(&mut line, served as i64)
+    let l2 = " elapsed_ms="
+    append_str(&mut line, &l2)
+    append_decimal(&mut line, elapsed)
+    push(line, 10)
+    let _w = net_write_stdout(&line)
+
+    let _cl = close(lfd)
+    return 0
+}
+
+// Write bytes to stdout (fd 1) via fs::write.
+fn net_write_stdout(b: &bytes) -> bool {
+    return fs::write_all(1, b)
+}

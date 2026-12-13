@@ -1,0 +1,373 @@
+// Magma — Cave's native I/O runtime Quarry (M7; ADR 0080, ADR 0081).
+//
+// One worker waits on MANY connections at once, so neither a client that stalls
+// mid-request (a slow *sender*) nor one that reads its response slowly (a slow
+// *reader*) holds up another connection that is ready. Granite's workers each
+// handle one connection at a time (blocking recv/send with a deadline); Magma
+// keeps every connection non-blocking and multiplexes them through a single
+// `std::net` epoll instance.
+//
+// Each connection moves through two phases, with explicit state for partial reads
+// AND partial writes so no single connection can block the loop:
+//   - READING: accumulate a request until its header block (CRLF CRLF) arrives,
+//     tracked by a 4-step state machine (no per-connection buffer needed).
+//   - WRITING: drain a FIXED shared response, tracked by a per-connection byte
+//     offset `wrote`; when a non-blocking `send` cannot take more, the connection
+//     is switched to wait for write-readiness (EPOLLOUT) and the loop moves on.
+// A connection that misses its deadline in either phase is closed (expired).
+//
+// This is plaintext, one worker, and one fixed response per route — the I/O model,
+// isolated. A per-request handler, keep-alive, and TLS remain later slices.
+
+use std::Option
+use net::accept
+use net::recv
+use net::send
+use net::close
+use net::set_nonblocking
+use net::set_sndbuf
+use net::epoll_add
+use net::epoll_del
+use net::epoll_mod
+use net::epoll_wait1
+use net::monotonic_millis
+
+// One multiplexed connection. Every field is a scalar, so `Conn` is COPYABLE —
+// which lets the loop keep a `[Conn]` table it can read by index, rewrite in place,
+// and swap-remove (none of which the language allows for a sequence whose elements
+// own a buffer). The request bytes are not buffered (the `crlf` state machine
+// spans recv chunks); the response is a single SHARED buffer, so a connection needs
+// only its write offset `wrote`, not a copy.
+//   crlf:   how many of CR LF CR LF have matched (4 = request header complete)
+//   phase:  0 = reading the request, 1 = writing the response
+//   wrote:  bytes of the shared response already sent (write phase)
+//   result: 0 = active, 1 = served, 2 = peer-closed (1/2 counted when set)
+struct Conn {
+    fd: i32,
+    deadline: i64,
+    crlf: i32,
+    phase: i32,
+    wrote: i32,
+    result: i32,
+}
+
+/// What a run of the loop did. `released` (served + expired + peer_closed) is the
+/// number of connection descriptors the loop closed — every one it accepted.
+pub struct Summary {
+    served: i32,
+    expired: i32,
+    peer_closed: i32,
+    errors: i32,
+}
+
+pub fn summary_served(s: &Summary) -> i32 { return s.served }
+pub fn summary_expired(s: &Summary) -> i32 { return s.expired }
+pub fn summary_peer_closed(s: &Summary) -> i32 { return s.peer_closed }
+pub fn summary_errors(s: &Summary) -> i32 { return s.errors }
+pub fn summary_released(s: &Summary) -> i32 {
+    return s.served + s.expired + s.peer_closed
+}
+
+// Advance the CRLF CRLF (end-of-header) state machine by one byte. Target
+// sequence: 13 10 13 10. A CR always (re)starts a partial match; anything else
+// resets. Returns the new state (4 once the full terminator has been seen).
+fn advance_crlf(st: i32, b: u8) -> i32 {
+    if st >= 4 {
+        return 4
+    }
+    if st == 0 {
+        if b == 13 { return 1 }
+        return 0
+    }
+    if st == 1 {
+        if b == 10 { return 2 }
+        if b == 13 { return 1 }
+        return 0
+    }
+    if st == 2 {
+        if b == 13 { return 3 }
+        return 0
+    }
+    // st == 3
+    if b == 10 { return 4 }
+    if b == 13 { return 1 }
+    return 0
+}
+
+/// Append every byte of `s` onto `out`.
+pub fn append_str(out: &mut bytes, s: &str) {
+    let n = len(s)
+    var i = 0
+    while i < n {
+        push(*out, s[i])
+        i = i + 1
+    }
+}
+
+/// A fixed minimal plaintext response, for a route that just proves the I/O path.
+/// `extra` zero bytes are appended to the body so a caller can size the response up
+/// (e.g. to exercise partial writes against a slow reader). The body length in the
+/// header stays correct.
+pub fn build_response(out: &mut bytes, extra: i32) {
+    let body_base = 6
+    let total = body_base + extra
+    let h0 = "HTTP/1.0 200 OK\r\nContent-Length: "
+    append_str(&mut *out, &h0)
+    append_decimal(&mut *out, total as i64)
+    let h1 = "\r\nConnection: close\r\n\r\nmagma\n"
+    append_str(&mut *out, &h1)
+    var i = 0
+    while i < extra {
+        push(*out, 46) // '.'
+        i = i + 1
+    }
+}
+
+fn append_decimal(out: &mut bytes, n: i64) {
+    if n == 0 {
+        push(*out, 48)
+        return
+    }
+    var digits: bytes = seq_new()
+    var v = n
+    while v > 0 {
+        push(digits, ((v % 10) + 48) as u8)
+        v = v / 10
+    }
+    var i = len(digits) - 1
+    while i >= 0 {
+        push(*out, digits[i])
+        i = i - 1
+    }
+}
+
+// Index of the connection with descriptor `fd` in `t`, or -1.
+fn find_fd(t: &[Conn], fd: i32) -> i32 {
+    var i = 0
+    while i < len(t) {
+        let c = t[i]
+        if c.fd == fd {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// Remove element `i` from `t` by swapping the last element into its place
+// (connection order is irrelevant). `Conn` is copyable, so this is a store + pop.
+fn remove_at(t: &mut [Conn], i: i32) {
+    let last = len(t) - 1
+    if i != last {
+        let moved = t[last]
+        t[i] = moved
+    }
+    match pop(*t) {
+        Some(c) => { let _k = c.fd }
+        None => {}
+    }
+}
+
+/// The general single-worker readiness loop. Accepts on `lfd`, gives each
+/// connection `budget_ms` to deliver a complete request, then drains the shared
+/// `resp` back to it (non-blocking, so a slow reader cannot block others); if
+/// `sndbuf > 0` each connection's send buffer is capped to that many bytes (to make
+/// a slow reader trigger partial writes). Returns once `served + expired >= target`
+/// (or after the `max_ms` safety cap), closing every connection it still holds.
+/// `lfd` is not closed (the caller owns it).
+pub fn serve(lfd: i32, budget_ms: i32, epfd: i32, resp: &bytes, sndbuf: i32, target: i32, max_ms: i32) -> Summary {
+    var served = 0
+    var expired = 0
+    var peer_closed = 0
+    var errors = 0
+    let rlen = len(resp)
+
+    let _nb = set_nonblocking(lfd)
+    let _ea = epoll_add(epfd, lfd)
+
+    var conns: [Conn] = seq_new()
+    let start = monotonic_millis()
+    var running = true
+
+    while running {
+        // Wait only until the nearest active-connection deadline.
+        let now = monotonic_millis()
+        var timeout = 500
+        var have = false
+        var nearest: i64 = 0
+        var s = 0
+        while s < len(conns) {
+            let c = conns[s]
+            if c.result == 0 {
+                if !have || c.deadline < nearest {
+                    nearest = c.deadline
+                    have = true
+                }
+            }
+            s = s + 1
+        }
+        if have {
+            var rem = nearest - now
+            if rem < 0 {
+                rem = 0
+            }
+            timeout = rem as i32
+        }
+
+        let r = epoll_wait1(epfd, timeout)
+        if r >= 0 {
+            let fd = r as i32
+            if fd == lfd {
+                let cfd = accept(lfd)
+                if cfd >= 0 {
+                    let _n = set_nonblocking(cfd)
+                    if sndbuf > 0 {
+                        let _b = set_sndbuf(cfd, sndbuf)
+                    }
+                    let _a = epoll_add(epfd, cfd)
+                    push(conns, Conn { fd: cfd, deadline: monotonic_millis() + (budget_ms as i64), crlf: 0, phase: 0, wrote: 0, result: 0 })
+                }
+            } else {
+                let idx = find_fd(&conns, fd)
+                if idx >= 0 {
+                    let c = conns[idx]
+                    if c.phase == 0 {
+                        // READING: pull what is available, advance the terminator.
+                        var chunk: bytes = seq_new()
+                        var z = 0
+                        while z < 2048 {
+                            push(chunk, 0)
+                            z = z + 1
+                        }
+                        let n = recv(fd, &mut chunk)
+                        if n == 0 {
+                            peer_closed = peer_closed + 1
+                            conns[idx] = Conn { fd: c.fd, deadline: c.deadline, crlf: c.crlf, phase: c.phase, wrote: 0, result: 2 }
+                        } else {
+                            if n < 0 {
+                                // EAGAIN/spurious: stay reading; the deadline bounds it.
+                                conns[idx] = c
+                            } else {
+                                var st = c.crlf
+                                var k = 0
+                                let got = n as i32
+                                var complete = false
+                                while k < got && !complete {
+                                    st = advance_crlf(st, chunk[k])
+                                    if st >= 4 {
+                                        complete = true
+                                    }
+                                    k = k + 1
+                                }
+                                if complete {
+                                    // Transition to WRITING; drain optimistically now.
+                                    var w = 0
+                                    var cont = true
+                                    while cont {
+                                        if w >= rlen {
+                                            cont = false
+                                        } else {
+                                            let sent = send(fd, resp, w, rlen - w)
+                                            if sent > 0 {
+                                                w = w + (sent as i32)
+                                            } else {
+                                                cont = false
+                                            }
+                                        }
+                                    }
+                                    if w >= rlen {
+                                        served = served + 1
+                                        conns[idx] = Conn { fd: c.fd, deadline: c.deadline, crlf: 4, phase: 1, wrote: w, result: 1 }
+                                    } else {
+                                        let _m = epoll_mod(epfd, fd, 1)
+                                        conns[idx] = Conn { fd: c.fd, deadline: c.deadline, crlf: 4, phase: 1, wrote: w, result: 0 }
+                                    }
+                                } else {
+                                    conns[idx] = Conn { fd: c.fd, deadline: c.deadline, crlf: st, phase: 0, wrote: 0, result: 0 }
+                                }
+                            }
+                        }
+                    } else {
+                        // WRITING: the socket is write-ready; drain as much as we can.
+                        var w = c.wrote
+                        var cont = true
+                        while cont {
+                            if w >= rlen {
+                                cont = false
+                            } else {
+                                let sent = send(fd, resp, w, rlen - w)
+                                if sent > 0 {
+                                    w = w + (sent as i32)
+                                } else {
+                                    cont = false
+                                }
+                            }
+                        }
+                        if w >= rlen {
+                            served = served + 1
+                            conns[idx] = Conn { fd: c.fd, deadline: c.deadline, crlf: c.crlf, phase: 1, wrote: w, result: 1 }
+                        } else {
+                            conns[idx] = Conn { fd: c.fd, deadline: c.deadline, crlf: c.crlf, phase: 1, wrote: w, result: 0 }
+                        }
+                    }
+                }
+            }
+        } else {
+            // r == -1 is a timeout (sweep deadlines); anything more negative errors.
+            let timeout_val = (0 - 1) as i64
+            if r != timeout_val {
+                errors = errors + 1
+            }
+        }
+
+        // Sweep: close finished connections and any whose deadline passed.
+        let now2 = monotonic_millis()
+        var j = 0
+        while j < len(conns) {
+            let c = conns[j]
+            var remove = false
+            if c.result != 0 {
+                remove = true
+            } else {
+                if c.deadline <= now2 {
+                    expired = expired + 1
+                    remove = true
+                }
+            }
+            if remove {
+                let _d = epoll_del(epfd, c.fd)
+                let _c = close(c.fd)
+                remove_at(&mut conns, j)
+            } else {
+                j = j + 1
+            }
+        }
+
+        if served + expired >= target {
+            running = false
+        }
+        if monotonic_millis() - start > (max_ms as i64) {
+            running = false
+        }
+    }
+
+    while len(conns) > 0 {
+        match pop(conns) {
+            Some(c) => {
+                let _d = epoll_del(epfd, c.fd)
+                let _k = close(c.fd)
+            }
+            None => {}
+        }
+    }
+
+    return Summary { served: served, expired: expired, peer_closed: peer_closed, errors: errors }
+}
+
+/// The ADR 0080 fixture entry point: serve the fixed minimal response (no extra
+/// body, no send-buffer cap) until `served + expired >= target`.
+pub fn serve_until(lfd: i32, budget_ms: i32, target: i32, epfd: i32, max_ms: i32) -> Summary {
+    var resp: bytes = seq_new()
+    build_response(&mut resp, 0)
+    return serve(lfd, budget_ms, epfd, &resp, 0, target, max_ms)
+}
